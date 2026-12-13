@@ -1,5 +1,12 @@
 # light-im 書き直し計画（たたき台）
 
+## コンセプト（2026-12-13）
+
+Sweet IME が「最新の環境で軽く快適に」だったのを、light-im は「古い環境でも軽く快適に」。多少上級者向き。
+
+- 目標は Sweet IME の数倍の軽さ（打鍵中のメモリ、ディスク、起動、1 キーの CPU）。測り方と結果は `docs/LIGHTWEIGHT.md`。
+- サイズを小さくし、OS のライブラリへの依存を減らす。精度は落とさない（語彙を削る変更は数字を出して相談してから）。
+
 sweet-ime（Rust 約10万行）を、機能を絞って Zig か C++ で書き直すための計画です。コードはまだ書いていません。
 調べた元: `/mnt/project-files/sweet-ime`（main = 451b911）の AGENTS.md、README、docs/V2-PROTOTYPE.md、crates/ 以下のソース。
 
@@ -271,3 +278,13 @@ everyday の伸びは、sweet-ime の規則がもともとこのデータを見�
 - エンジンはフロントに依存しない作り（Session がキー → 未確定文字列・候補・確定を全部持つ）にしてあるので、IBus フロントはその薄い翻訳層だけで済む（sweet-ime の IBus フロントは C で 600 行、候補は IBus 側が描画）。
 - **おすすめ: v1 に IBus を入れる。** fcitx5 はもう動いているので、その次に IBus フロントを足し、v1 を「fcitx5 と IBus の両方」にする。順番は fcitx5（済）→ IBus → 配布。
 - 代わりの案: v1 は fcitx5 だけで出し、IBus は v0.2 で 2 つ目のプラットフォームとして足す（最初の計画どおり）。
+
+## 軽量化（2026-12-13）
+
+詳しい数字と測り方は `docs/LIGHTWEIGHT.md`。
+
+- 辞書を新形式 LIMDIC02 にした（上の「辞書の新形式（案）」のハッシュ表ではなく、前方一致圧縮した整列済みの読みを 32 語ごとのブロックで二分探索する形）。76 MB → 22.9 MB、語彙はそのまま。変換結果と精度は v1 と完全に同じ。
+- 打鍵後のメモリは fcitx5 で 75 MB → 27 MB（Sweet IME は 76〜80 MB）、IBus で 72 MB → 24 MB（Sweet IME は 72 MB）。
+- バイナリは隠しシンボルとリンク時の不要コード削除で fcitx5 アドオン 525 KB → 422 KB（Sweet IME は 14.6 MB）。
+- `LIGHTIM_STATIC_RUNTIME` で IBus エンジンとツールに libstdc++/libgcc を静的リンクできる。既定は OFF（理由は LIGHTWEIGHT.md）。
+- 残り: 1 キーの CPU は Sweet IME の 1.6〜1.9 倍軽い程度。Space での変換時のタイポ補正が重く、数倍にするにはその候補の絞り込みを見直す。

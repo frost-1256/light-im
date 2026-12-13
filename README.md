@@ -1,5 +1,13 @@
 # light-im
 
+> Sweet IME が「最新の環境で軽く快適に」だったのを、light-im は「古い環境でも軽く快適に」。
+> 多少上級者向き。
+
+Sweet IME aims to be light and comfortable on current systems; light-im aims
+to be light and comfortable on old ones too, and is a little more for
+experienced users. It uses about a third of Sweet IME's memory while typing
+and a quarter of its disk space (see `docs/LIGHTWEIGHT.md`).
+
 A light Japanese input method for Linux, written in C++17. The conversion
 engine is a port of [Sweet IME](https://github.com/frost-1256/sweet-ime)'s
 engine (romaji input, Mozc-dictionary lattice conversion with bunsetsu,
@@ -28,6 +36,9 @@ extra-cmake-modules) for fcitx5, and ibus-1.0 1.5.19+ (with pkg-config) for
 IBus. `-DLIGHTIM_FCITX5=ON|OFF` and `-DLIGHTIM_IBUS=ON|OFF` force either.
 The oldest targets are RHEL 8 and 9; their standard input framework is IBus,
 and fcitx5 is not packaged for them.
+`-DLIGHTIM_STATIC_RUNTIME=ON` links libstdc++ and libgcc into the IBus
+engine and the tools (not the fcitx5 add-on); it is off by default, and on
+RHEL 8 it needs `libstdc++-static` from CodeReady Builder.
 The prefix must be the one fcitx5 and IBus were installed to (usually
 `/usr`), or they will not find light-im.
 
