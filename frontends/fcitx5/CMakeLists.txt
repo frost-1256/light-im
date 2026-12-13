@@ -35,3 +35,11 @@ if(LIGHTIM_BUILD_TESTS AND LIGHTIM_MOZC_DIR)
         add_test(NAME fcitx5 COMMAND test_fcitx5)
     endif()
 endif()
+
+# Memory, start-up and per-key timing of an fcitx5 addon (light-im or any
+# other input method), with fcitx5 run in-process. See docs/LIGHTWEIGHT.md.
+find_package(Fcitx5ModuleTestFrontend QUIET)
+if(TARGET Fcitx5::Module::TestFrontend)
+    add_executable(bench_fcitx5 ${PROJECT_SOURCE_DIR}/tools/bench/bench_fcitx5.cpp)
+    target_link_libraries(bench_fcitx5 PRIVATE Fcitx5::Core Fcitx5::Module::TestFrontend)
+endif()
