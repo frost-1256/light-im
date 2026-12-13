@@ -1,0 +1,22 @@
+# Cost corrections for system dictionary words: reading, surface, and an
+# offset added to the cost of every entry with them (higher is rarer). Each
+# row must match an entry. Add a row when a common word loses to a rarer one
+# of the same reading, with a test sentence in eval/everyday.tsv.
+# From sweet-ime (MIT). Rows for SudachiDict words are left out: light-im
+# v1 builds from Mozc dictionary_oss only.
+# 他に案ある: the bean paste あん (4845) was cheaper than 案 (4957).
+あん	あん	1000
+# 給料日 is a common noun and should stay intact after a date expression.
+きゅうりょうび	給料日	-1700
+# 歌詞 should win over 化+し for standalone かし.
+かし	歌詞	-700
+# Favor the colloquial adjective デカく and the temporal compound 補正後.
+でかく	デカく	-1600
+ほせいご	補正後	-4300
+# Established terms that split into more common short homophones.
+ふくじょし	副助詞	-4700
+# The place name should stay intact instead of splitting into た + 強羅.
+たごうら	田子浦	-2200
+# おんじょう is a rare Buddhist reading of 音声, but Mozc prices it like
+# おんせい, so it beat the common 温情.
+おんじょう	音声	2500
