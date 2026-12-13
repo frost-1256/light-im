@@ -27,6 +27,8 @@ endif()
 add_library(lightim_engine STATIC
     engine/src/romaji.cpp
     engine/src/kana.cpp
+    engine/src/number.cpp
+    engine/src/context_rules.cpp
     engine/src/dictionary.cpp
     engine/src/learning.cpp
     engine/src/converter.cpp
@@ -51,6 +53,8 @@ if(LIGHTIM_MOZC_DIR)
         OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/system.dict
         COMMAND light-dictc ${LIGHTIM_MOZC_DIR} ${CMAKE_CURRENT_BINARY_DIR}/system.dict ${CMAKE_CURRENT_SOURCE_DIR}/data
         DEPENDS light-dictc ${CMAKE_CURRENT_SOURCE_DIR}/data/compounds.tsv ${CMAKE_CURRENT_SOURCE_DIR}/data/cost_adjustments.tsv
+                ${CMAKE_CURRENT_SOURCE_DIR}/data/tech_terms.tsv ${CMAKE_CURRENT_SOURCE_DIR}/data/net_slang.tsv
+                ${CMAKE_CURRENT_SOURCE_DIR}/data/vrchat.tsv
         COMMENT "Building system.dict from Mozc dictionary_oss"
         VERBATIM)
     add_custom_target(dictionary ALL DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/system.dict)

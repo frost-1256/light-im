@@ -39,6 +39,12 @@ build/light-cli --dict build/system.dict typo kakuynin
 build/light-cli --dict build/system.dict keys 'watashihagakkouniikimasu{space}{right}{s-left}'
 ```
 
+To measure conversion accuracy on a test set (Mozc's evaluation.tsv format):
+
+```sh
+build/light-cli --dict build/system.dict --no-history eval eval/holdout.tsv
+```
+
 ## Keys
 
 | Key | Composing | Converting |
@@ -63,4 +69,4 @@ light-im is MIT licensed (see `LICENSE`), including the code ported from
 Sweet IME. `system.dict` is built from Mozc's dictionary_oss: see
 `licenses/mozc-LICENSE.txt` (BSD-3-Clause, Google) and
 `licenses/mozc-dictionary_oss-README.txt` (IPAdic and other notices), which
-are installed with it. `data/` comes from Sweet IME (MIT).
+are installed with it. `data/` and `eval/everyday.tsv`, `eval/newwords.tsv` come from Sweet IME (MIT).

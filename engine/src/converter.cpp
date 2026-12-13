@@ -1,11 +1,14 @@
 #include "lightim/converter.h"
 
+#include "context_rules.h"
 #include "lightim/kana.h"
+#include "lightim/number.h"
 #include "lightim/utf8.h"
 
 #include <algorithm>
 #include <climits>
 #include <cmath>
+#include <cstring>
 #include <queue>
 #include <unordered_set>
 
@@ -82,19 +85,328 @@ struct Converter::Lattice {
     }
 };
 
-Converter::Converter(const Dictionary& dict, UserHistory* history) : dict_(dict), history_(history) {}
+
+struct Converter::Tables {
+    static constexpr std::uint8_t kBosAux = 1;      // 動詞,非自立 / 形容詞,非自立 (the くる of 持ってくる)
+    static constexpr std::uint8_t kNounSuffix = 2;  // 名詞,接尾
+    std::vector<std::uint8_t> flags;                // by POS id
+    int number_kanji = -1;                          // 名詞,数
+    int number_arabic = -1;                         // 名詞,数,アラビア数字
+    std::uint16_t noun = 0;                         // 名詞,一般
+    struct Ending {
+        const char* lengthened;
+        std::uint16_t lid, rid;
+        std::int32_t cost;
+    };
+    std::vector<Ending> endings;  // わぁ, さー, ... as the sentence-ending particle
+
+    explicit Tables(const Dictionary& dict) {
+        flags.assign(dict.pos_count(), 0);
+        for (std::size_t i = 0; i < dict.pos_count(); ++i) {
+            std::string_view f = dict.feature(static_cast<std::uint16_t>(i));
+            if (f.compare(0, std::strlen("動詞,非自立,"), "動詞,非自立,") == 0 ||
+                f.compare(0, std::strlen("形容詞,非自立,"), "形容詞,非自立,") == 0)
+                flags[i] |= kBosAux;
+            if (f.compare(0, std::strlen("名詞,接尾"), "名詞,接尾") == 0) flags[i] |= kNounSuffix;
+        }
+        number_kanji = dict.pos_id("名詞,数,*,*,*,*,*");
+        number_arabic = dict.pos_id("名詞,数,アラビア数字,*,*,*,*");
+        int n = dict.pos_id("名詞,一般,*,*,*,*,*");
+        noun = n >= 0 ? static_cast<std::uint16_t>(n) : dict.unknown_id();
+        static const char* const kEndings[][2] = {{"わぁ", "わ"}, {"さぁ", "さ"}, {"さー", "さ"}, {"なぁ", "な"},
+                                                  {"ねぇ", "ね"}, {"よぉ", "よ"}, {"ぞぉ", "ぞ"}, {"ぜぇ", "ぜ"}};
+        for (const auto& pair : kEndings) {
+            const Entry* best = nullptr;
+            Entry found{};
+            dict.lookup(pair[1], [&](const Entry& e) {
+                if (e.surface != pair[1]) return;
+                if (dict.feature(e.lid).compare(0, std::strlen("助詞,終助詞,"), "助詞,終助詞,") != 0) return;
+                if (!best || e.cost < found.cost) {
+                    found = e;
+                    best = &found;
+                }
+            });
+            if (best) endings.push_back({pair[0], found.lid, found.rid, found.cost});
+        }
+    }
+    bool has(std::uint16_t id, std::uint8_t flag) const { return id < flags.size() && (flags[id] & flag); }
+};
+
+Converter::Converter(const Dictionary& dict, UserHistory* history)
+    : dict_(dict), history_(history), tables_(std::make_shared<Tables>(dict)) {}
 
 // Calls emit(start, end, lid, rid, wcost, surface, learned, unknown) for
 // every word of the lattice over `text`.
+namespace {
+
+bool starts_with(std::string_view s, std::string_view p) { return s.substr(0, p.size()) == p; }
+bool ends_with(std::string_view s, std::string_view p) {
+    return s.size() >= p.size() && s.substr(s.size() - p.size()) == p;
+}
+
+// A word placed in the lattice besides the dictionary words: numbers read
+// out in kana, colloquial endings and a few casual phrases.
+struct Extra {
+    std::size_t start, end;
+    std::uint16_t lid, rid;
+    std::int32_t cost;
+    std::string surface;
+};
+
+constexpr std::int32_t kNumberCost = 2000;
+// A number reading that is also an ordinary word (さんじゅう 三重) is more often that word.
+constexpr std::int32_t kNumberWordPenalty = 800;
+// A trailing に is more often the particle (三重に重なる).
+constexpr std::int32_t kNumberParticlePenalty = 1500;
+constexpr std::int32_t kNumberArabicExtra = 650;
+
+bool numeral_surface(std::string_view s) {
+    static const std::u32string kNumerals = U"〇一二三四五六七八九十百千万億兆";
+    std::size_t i = 0;
+    while (i < s.size()) {
+        char32_t c = utf8::next(s, i);
+        if (!(c >= U'0' && c <= U'9') && kNumerals.find(c) == std::u32string::npos) return false;
+    }
+    return true;
+}
+
+void number_extras(const Dictionary& dict, const Converter::Tables& t, std::string_view text,
+                   std::vector<Extra>& out) {
+    if (t.number_kanji < 0 || t.number_arabic < 0) return;
+    const auto kid = static_cast<std::uint16_t>(t.number_kanji);
+    const auto aid = static_cast<std::uint16_t>(t.number_arabic);
+    const std::vector<std::size_t> cb = utf8::boundaries(text);
+    for (std::size_t ci = 0; ci + 1 < cb.size(); ++ci) {
+        const std::size_t start = cb[ci];
+        for (const auto& n : number::parse_prefixes(text.substr(start))) {
+            const std::size_t end = start + n.len;
+            bool word = end - start <= 3;
+            if (!word)
+                dict.lookup(text.substr(start, end - start), [&](const Entry& e) {
+                    if (!numeral_surface(e.surface)) word = true;
+                });
+            const bool particle = ends_with(text.substr(0, end), "に") && end - start > 3;
+            const std::int32_t cost =
+                kNumberCost + (word ? kNumberWordPenalty : 0) + (particle ? kNumberParticlePenalty : 0);
+            // Multi-digit numbers are mostly written in Arabic digits; single
+            // digits and standalone round units (一万, 一億) keep kanji.
+            const bool standalone_unit = start == 0 && end == text.size() &&
+                                         (n.value == 10000 || n.value == 100000000 || n.value == 1000000000000ULL);
+            const std::int32_t arabic_extra = n.value >= 10 ? (word ? 700 : 610) : kNumberArabicExtra;
+            const std::int32_t kanji_extra = n.value >= 10 && !standalone_unit ? 800 : 0;
+            out.push_back({start, end, kid, kid, cost + kanji_extra, number::to_kanji(n.value)});
+            // Days after a month (さんがつじゅうごにち) are written in digits.
+            const bool day = n.value >= 11 && n.value <= 31 && starts_with(text.substr(end), "にち") &&
+                             ends_with(text.substr(0, start), "がつ");
+            out.push_back({start, end, aid, aid, cost + arabic_extra - (day ? 2000 : 0), std::to_string(n.value)});
+            std::string big = number::to_arabic_big(n.value);
+            if (!big.empty()) {
+                out.push_back({start, end, aid, aid, cost + (standalone_unit ? arabic_extra : arabic_extra - 100),
+                               std::move(big)});
+            } else if (n.value >= 200 && n.value <= 900 && n.value % 100 == 0) {
+                out.push_back({start, end, aid, aid, cost + arabic_extra + 200, std::to_string(n.value / 100) + "百"});
+            } else if (n.value >= 2000 && n.value <= 9000 && n.value % 1000 == 0) {
+                out.push_back({start, end, aid, aid, cost + arabic_extra + 200, std::to_string(n.value / 1000) + "千"});
+            }
+        }
+    }
+    // Irregular day readings (じゅうよっか, はつか).
+    static const struct {
+        const char* reading;
+        const char* arabic;
+        const char* kanji;
+        bool after_month_only;
+    } kDays[] = {{"じゅうよっか", "14日", "十四日", false},
+                 {"にじゅうよっか", "24日", "二十四日", false},
+                 {"はつか", "20日", "二十日", true}};
+    for (const auto& d : kDays) {
+        const std::string_view r = d.reading;
+        for (std::size_t at = text.find(r); at != std::string_view::npos; at = text.find(r, at + 1)) {
+            const std::size_t end = at + r.size();
+            const bool after_month = ends_with(text.substr(0, at), "がつ");
+            if (d.after_month_only && !after_month && !(at == 0 && end == text.size())) continue;
+            const std::int32_t base = after_month ? 2400 : 2700;
+            out.push_back({at, end, t.noun, t.noun, base, d.arabic});
+            out.push_back({at, end, t.noun, t.noun, base + 200, d.kanji});
+        }
+    }
+}
+
+bool is_sentence_mark(char32_t c) {
+    return c == U'、' || c == U'。' || c == U'，' || c == U'．' || c == U'！' || c == U'？' || c == U'…' ||
+           c == U'!' || c == U'?' || c == U',' || c == U'.';
+}
+
+// The cheapest dictionary entry with exactly this surface for this reading.
+bool cheapest(const Dictionary& dict, std::string_view key, Entry* out) {
+    bool found = false;
+    dict.lookup(key, [&](const Entry& e) {
+        if (e.surface == key && (!found || e.cost < out->cost)) {
+            *out = e;
+            found = true;
+        }
+    });
+    return found;
+}
+
+void phrase_extras(const Dictionary& dict, const Converter::Tables& t, std::string_view text,
+                   std::vector<Extra>& out) {
+    // Lengthened sentence-ending particles (来るわぁ, 行くさー). Without them
+    // the small vowel becomes an unknown word and drags the verb into a
+    // noun (戦ー, 尽くさぁ).
+    std::string_view body = text;
+    for (;;) {
+        std::string tmp(body);
+        if (!utf8::pop_back(tmp)) break;
+        std::size_t i = tmp.size();
+        char32_t c = utf8::next(body, i);
+        if (c == U'ー' || !is_sentence_mark(c)) break;
+        body = body.substr(0, tmp.size());
+    }
+    for (const auto& e : t.endings) {
+        std::string_view l = e.lengthened;
+        if (body.size() > l.size() && ends_with(body, l)) {
+            out.push_back({body.size() - l.size(), body.size(), e.lid, e.rid, e.cost + 700, std::string(l)});
+            break;
+        }
+    }
+    // Casual words usually written in kana: まじか？ なしか？ (not 間近, 噺家)
+    // take the part of speech of どうか, and もうそろ / りょ that of a reply.
+    struct Casual {
+        std::size_t start;
+        std::string_view reading;
+        const char* like;
+    };
+    std::vector<Casual> casual;
+    static const char* const kOpenings[][2] = {{"もうそろ", "そろそろ"}, {"あーね", "ああ"}, {"りょ", "ああ"}, {"うん", "うん"}};
+    for (const auto& o : kOpenings) {
+        std::string_view r = o[0];
+        if (!starts_with(text, r)) continue;
+        std::string_view tail = text.substr(r.size());
+        bool ok = tail.empty();
+        if (!ok) {
+            std::size_t i = 0;
+            ok = is_sentence_mark(utf8::next(tail, i));
+        }
+        if (!ok && r == "もうそろ")
+            for (const char* head : {"いこう", "いく", "かえ", "ねる", "でかけ", "はじめ", "おわ"})
+                if (starts_with(tail, head)) ok = true;
+        if (ok) {
+            casual.push_back({0, r, o[1]});
+            break;
+        }
+    }
+    for (std::string_view q : {std::string_view("？"), std::string_view("?")}) {
+        if (!ends_with(text, q)) continue;
+        std::string_view qbody = text.substr(0, text.size() - q.size());
+        for (std::string_view r : {"ありか", "なしか", "まだか", "まじか", "ほんとか"}) {
+            if (!ends_with(qbody, r)) continue;
+            std::string_view before = qbody.substr(0, qbody.size() - r.size());
+            bool ok = before.empty();
+            if (!ok) {
+                std::string tmp(before);
+                utf8::pop_back(tmp);
+                std::size_t i = tmp.size();
+                char32_t c = utf8::next(before, i);
+                ok = c == U'は' || is_sentence_mark(c);
+            }
+            if (ok) {
+                casual.push_back({before.size(), r, "どうか"});
+                break;
+            }
+        }
+    }
+    for (const auto& c : casual) {
+        Entry e{};
+        if (!cheapest(dict, c.like, &e)) continue;
+        out.push_back({c.start, c.start + c.reading.size(), e.lid, e.rid, std::min<std::int32_t>(e.cost, 1500),
+                       std::string(c.reading)});
+    }
+    // こんにちわ -> こんにちは (the phonetic spelling stays a candidate).
+    for (const auto& g : {std::make_pair("こんにちわ", "こんにちは"), std::make_pair("こんばんわ", "こんばんは")}) {
+        std::string_view r = g.first;
+        if (!starts_with(text, r)) continue;
+        std::string_view rest = text.substr(r.size());
+        std::size_t i = 0;
+        if (!rest.empty() && !is_sentence_mark(utf8::next(rest, i))) continue;
+        Entry e{};
+        if (cheapest(dict, g.second, &e)) out.push_back({0, r.size(), e.lid, e.rid, e.cost - 700, g.second});
+    }
+}
+
+// Typed punctuation that the dictionary spells otherwise (？ as ?), so its
+// connection costs apply.
+std::string_view punctuation_key(std::string_view literal) {
+    if (literal == "！") return "!";
+    if (literal == "？") return "?";
+    if (literal == "，") return "、";
+    if (literal == "．") return "。";
+    return literal;
+}
+
+bool is_vowel(char32_t c) { return c == U'あ' || c == U'い' || c == U'う' || c == U'え' || c == U'お'; }
+
+}  // namespace
+
+// Calls emit(start, end, lid, rid, wcost, surface, learned, unknown) for
+// every word of the lattice over `text`, in order of start.
 template <typename Emit>
-void enumerate_nodes(const Dictionary& dict, const UserHistory* hist, std::string_view text,
-                     const std::vector<std::size_t>& boundaries, Emit&& emit) {
+void enumerate_nodes(const Dictionary& dict, const Converter::Tables& t, const UserHistory* hist,
+                     std::string_view text, const std::vector<std::size_t>& boundaries, Emit&& emit) {
     const std::uint16_t unk = dict.unknown_id();
     const std::vector<std::size_t> cb = utf8::boundaries(text);
     const std::size_t max_bytes = dict.max_reading_bytes();
+    const std::size_t len = text.size();
+
+    std::vector<Extra> extras;
+    number_extras(dict, t, text, extras);
+    phrase_extras(dict, t, text, extras);
+    std::stable_sort(extras.begin(), extras.end(), [](const Extra& a, const Extra& b) { return a.start < b.start; });
+    std::size_t next_extra = 0;
+    auto emit_extras_until = [&](std::size_t pos) {
+        for (; next_extra < extras.size() && extras[next_extra].start <= pos; ++next_extra) {
+            const Extra& x = extras[next_extra];
+            if (x.end > x.start && !crosses(boundaries, x.start, x.end))
+                emit(x.start, x.end, x.lid, x.rid, x.cost, x.surface, false, false);
+        }
+    };
+
+    // A lone し is usually a fragment, not 死.
+    const bool shi_input = text == "し";
+    // A trailing run of one vowel is emphasis (テストあああ): keep one-kana
+    // kanji from taking it.
+    std::size_t trailing_vowel_start = len;
+    {
+        std::u32string u = utf8::decode(text);
+        if (!u.empty() && is_vowel(u.back())) {
+            std::size_t k = u.size();
+            while (k > 0 && u[k - 1] == u.back()) --k;
+            trailing_vowel_start = len - (u.size() - k) * 3;
+        }
+    }
+    // A final か after a na-adjective stem is the question particle
+    // (大丈夫か), not the suffix 化, unless the whole reading is a 化 word.
+    bool final_ka_question = false;
+    if (len >= 9 && ends_with(text, "か")) {
+        bool lexical = false;
+        dict.lookup(text, [&](const Entry& e) {
+            if (ends_with(e.surface, "化")) lexical = true;
+        });
+        if (!lexical) {
+            std::int32_t min_kd = INT32_MAX, min_other = INT32_MAX;
+            dict.lookup(text.substr(0, len - 3), [&](const Entry& e) {
+                if (dict.meta(e.rid) & PosMeta::kKeiyodoshiGokan) min_kd = std::min<std::int32_t>(min_kd, e.cost);
+                else min_other = std::min<std::int32_t>(min_other, e.cost);
+            });
+            final_ka_question = min_kd < INT32_MAX && min_other > min_kd + 400;
+        }
+    }
+    std::vector<const context_rules::Rule*> rules;
+
     std::size_t ci = 0;  // index into cb
     while (ci + 1 < cb.size()) {
         const std::size_t pos = cb[ci];
+        emit_extras_until(pos);
         std::size_t tmp = pos;
         const char32_t c = utf8::next(text, tmp);
         if (!is_kana(c)) {
@@ -102,8 +414,8 @@ void enumerate_nodes(const Dictionary& dict, const UserHistory* hist, std::strin
             // unless the dictionary knows it (punctuation).
             std::size_t cj = ci + 1;
             while (cj + 1 < cb.size()) {
-                std::size_t t = cb[cj];
-                if (is_kana(utf8::next(text, t))) break;
+                std::size_t t2 = cb[cj];
+                if (is_kana(utf8::next(text, t2))) break;
                 ++cj;
             }
             std::size_t e = cb[cj];
@@ -111,10 +423,16 @@ void enumerate_nodes(const Dictionary& dict, const UserHistory* hist, std::strin
                 if (pos < b && b < e) e = std::min(e, b);
             std::string_view run = text.substr(pos, e - pos);
             std::uint16_t lid = unk, rid = unk;
+            // A run of digits is a number.
+            bool digits = true;
+            for (char ch : run)
+                if (ch < '0' || ch > '9') digits = false;
+            if (digits && t.number_arabic >= 0) lid = rid = static_cast<std::uint16_t>(t.number_arabic);
             std::int32_t cost = Converter::kUnknownRunCost;
-            bool unknown = true;
-            dict.lookup(run, [&](const Entry& entry) {
-                if (entry.surface == run && entry.cost < cost) {
+            bool unknown = !digits;
+            const std::string_view key = punctuation_key(run);
+            dict.lookup(key, [&](const Entry& entry) {
+                if (entry.surface == key && entry.cost < cost) {
                     lid = entry.lid;
                     rid = entry.rid;
                     cost = entry.cost;
@@ -129,14 +447,64 @@ void enumerate_nodes(const Dictionary& dict, const UserHistory* hist, std::strin
             while (ci + 1 < cb.size() && cb[ci] < e) ++ci;
             continue;
         }
+        const std::string_view rest = text.substr(pos);
+        const std::string_view before = text.substr(0, pos);
+        const std::size_t cl = cb[ci + 1] - pos;
+        context_rules::candidates(rest, &rules);
+        const bool repeated_vowel = pos >= trailing_vowel_start && rest.size() >= 3 * cl;
+        // A dictionary compound starting with the particle hides the
+        // boundary in 元に|戻して.
+        const bool starts_with_nimodo = pos > 0 && starts_with(rest, "にもど");
+        std::int32_t ka_suffix_penalty = 0;
+        if (c == U'か') {
+            std::string_view after_ka = rest.substr(cl);
+            if (starts_with(after_ka, "のように") || starts_with(after_ka, "のような") ||
+                starts_with(after_ka, "のようで"))
+                ka_suffix_penalty = 1600;
+            else if (final_ka_question && pos + cl == len)
+                ka_suffix_penalty = 1400;
+        }
+        // Adjusts the cost of a word read as text[pos, pos+l).
+        auto adjust = [&](std::size_t l, const Entry& entry, std::int32_t cost) {
+            if (!rules.empty())
+                cost -= context_rules::bonus(rules, before, rest.substr(0, l), rest.substr(l), entry.surface);
+            if (shi_input && entry.surface == "死") cost += 4000;
+            if (repeated_vowel && l == cl) {
+                bool all_kana = true;
+                std::size_t i = 0;
+                while (i < entry.surface.size())
+                    if (!is_kana(utf8::next(entry.surface, i))) all_kana = false;
+                if (!all_kana) cost += 1200;
+            }
+            if (ka_suffix_penalty && l == cl && entry.surface == "化" && t.has(entry.lid, Converter::Tables::kNounSuffix))
+                cost += ka_suffix_penalty;
+            if (pos == 0) {
+                // A one-kana particle opening the sentence (は|以下 for 配下).
+                static const char* const kParticles[] = {"は", "が", "を", "に", "の", "へ", "で", "も", "て", "と", "や"};
+                if (l == 3 && l < len && dict.pos_class(entry.lid) == PosClass::Functional &&
+                    entry.surface == rest.substr(0, 3))
+                    for (const char* p : kParticles)
+                        if (entry.surface == p) cost += 2000;
+                // Auxiliary verbs connect to the sentence start more cheaply
+                // than the main verb (くるじゃん for 来るじゃん).
+                if (t.has(entry.lid, Converter::Tables::kBosAux)) cost += 2000;
+            }
+            return cost;
+        };
         std::size_t longest_non_noun = 0;
         for (std::size_t cj = ci + 1; cj < cb.size(); ++cj) {
             const std::size_t e = cb[cj];
             if (e - pos > max_bytes) break;
             if (crosses(boundaries, pos, e)) break;
-            dict.lookup(text.substr(pos, e - pos), [&](const Entry& entry) {
-                if (dict.meta(entry.lid) & PosMeta::kNonNoun) longest_non_noun = std::max(longest_non_noun, e - pos);
-                emit(pos, e, entry.lid, entry.rid, entry.cost, entry.surface, false, false);
+            const std::size_t l = e - pos;
+            dict.lookup(text.substr(pos, l), [&](const Entry& entry) {
+                if (starts_with_nimodo && l >= 9 && starts_with(entry.surface, "に戻")) return;
+                if (dict.meta(entry.lid) & PosMeta::kNonNoun) longest_non_noun = std::max(longest_non_noun, l);
+                emit(pos, e, entry.lid, entry.rid, adjust(l, entry, entry.cost), entry.surface, false, false);
+                // 一人 -> 1人 and the like.
+                std::string arabic = number::counter_variant(entry.surface);
+                if (!arabic.empty())
+                    emit(pos, e, entry.lid, entry.rid, entry.cost + kNumberArabicExtra, arabic, false, false);
             });
         }
         if (hist) {
@@ -168,7 +536,7 @@ void enumerate_nodes(const Dictionary& dict, const UserHistory* hist, std::strin
                 const std::uint16_t slid = learned.lid < dict.pos_count() ? learned.lid : unk;
                 const std::uint16_t srid = learned.rid < dict.pos_count() ? learned.rid : unk;
                 if (pos_costs.empty()) {
-                    emit(pos, e, slid, srid, learned_cost(4000), learned.surface, true, false);
+                    emit(pos, e, slid, srid, adjust(l, Entry{slid, srid, 4000, learned.surface}, learned_cost(4000)), learned.surface, true, false);
                     return;
                 }
                 std::int32_t min_cost = 4000;
@@ -179,7 +547,7 @@ void enumerate_nodes(const Dictionary& dict, const UserHistory* hist, std::strin
                 }
                 if (!has_stored) pos_costs.push_back({slid, srid, min_cost});
                 for (auto& pc : pos_costs)
-                    emit(pos, e, pc.lid, pc.rid, learned_cost(pc.cost), learned.surface, true, false);
+                    emit(pos, e, pc.lid, pc.rid, adjust(l, Entry{pc.lid, pc.rid, 0, learned.surface}, learned_cost(pc.cost)), learned.surface, true, false);
             });
         }
         // Always allow a single-character fallback to keep the lattice connected.
@@ -187,6 +555,7 @@ void enumerate_nodes(const Dictionary& dict, const UserHistory* hist, std::strin
         emit(pos, e, unk, unk, Converter::kUnknownCharCost, text.substr(pos, e - pos), false, true);
         ++ci;
     }
+    emit_extras_until(len);
 }
 
 void Converter::build(Lattice& lat, std::string_view text, const std::vector<std::size_t>& boundaries) const {
@@ -201,7 +570,7 @@ void Converter::build(Lattice& lat, std::string_view text, const std::vector<std
     lat.ends[0].push_back(kBos);
     lat.nodes.push_back(Node{len, len, 0, 0, 0, "", false, false, kInf, kNone});
     lat.begins[len].push_back(kEos);
-    enumerate_nodes(dict_, learning() ? history_ : nullptr, text, boundaries,
+    enumerate_nodes(dict_, *tables_, learning() ? history_ : nullptr, text, boundaries,
                     [&](std::size_t s, std::size_t e, std::uint16_t lid, std::uint16_t rid, std::int32_t cost,
                         std::string_view surface, bool learned, bool unknown) {
                         lat.push(Node{s, e, lid, rid, cost, std::string(surface), learned, unknown, kInf, kNone});
@@ -461,7 +830,7 @@ std::int32_t Converter::path_cost(std::string_view reading) const {
     ends[0].push_back({0, 0});
     // Nodes are emitted in order of their start, so every predecessor of a
     // node is final when the node is scored.
-    enumerate_nodes(dict_, learning() ? history_ : nullptr, reading, {},
+    enumerate_nodes(dict_, *tables_, learning() ? history_ : nullptr, reading, {},
                     [&](std::size_t s, std::size_t e, std::uint16_t lid, std::uint16_t rid, std::int32_t cost,
                         std::string_view, bool, bool) {
                         const auto& preds = ends[s];

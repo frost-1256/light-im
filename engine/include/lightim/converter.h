@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -87,8 +88,14 @@ private:
     void for_each_nbest(const Lattice& lat, std::size_t max_paths, F&& f) const;
     std::vector<Word> to_words(const Lattice& lat, const std::vector<std::uint32_t>& path) const;
 
+public:
+    // POS ids and words looked up once for the cost adjustments (converter.cpp).
+    struct Tables;
+
+private:
     const Dictionary& dict_;
     UserHistory* history_;
+    std::shared_ptr<const Tables> tables_;
     bool learning_ = true;
 };
 

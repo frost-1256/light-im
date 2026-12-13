@@ -3,7 +3,8 @@
 //
 // Usage: light-dictc <dictionary_oss dir> <output.dict> [<data dir>]
 //
-// <data dir> holds compounds.tsv and cost_adjustments.tsv (light-im's data/).
+// <data dir> holds compounds.tsv, cost_adjustments.tsv and the word lists
+// tech_terms.tsv, net_slang.tsv and vrchat.tsv (light-im's data/).
 
 #include "lightim/dictionary.h"
 
@@ -147,6 +148,26 @@ void adjust_costs(std::vector<SourceEntry>& entries, const std::vector<std::stri
     }
 }
 
+// Word lists (reading, surface, cost, optional kana form) added as common
+// nouns. The optional fourth column is used by sweet-ime for typing the word
+// in ASCII; light-im reads kana only, so it is ignored.
+void add_word_list(std::vector<SourceEntry>& entries, std::uint16_t noun, const std::vector<std::string>& lines,
+                   const std::string& file) {
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        const std::string& line = lines[i];
+        if (line.empty() || line[0] == '#') continue;
+        const std::string where = file + ":" + std::to_string(i + 1);
+        auto f = split(line, '\t');
+        if (f.size() < 3 || f.size() > 4) fail(where + ": expected reading, surface, cost and an optional kana form");
+        SourceEntry e;
+        e.reading = f[0];
+        e.surface = f[1];
+        e.lid = e.rid = noun;
+        e.cost = clamp_cost(parse_int(f[2], where));
+        entries.push_back(std::move(e));
+    }
+}
+
 int run(int argc, char** argv) {
     if (argc < 3 || argc > 4) {
         std::cerr << "usage: light-dictc <dictionary_oss dir> <output.dict> [<data dir>]\n";
@@ -242,6 +263,13 @@ int run(int argc, char** argv) {
         lines.clear();
         if (!read_lines(data + "/cost_adjustments.tsv", &lines)) fail("cannot read " + data + "/cost_adjustments.tsv");
         adjust_costs(entries, lines, "cost_adjustments.tsv");
+        auto noun = std::find(features.begin(), features.end(), "名詞,一般,*,*,*,*,*");
+        if (noun == features.end()) fail("id.def has no 名詞,一般");
+        for (const char* name : {"tech_terms.tsv", "net_slang.tsv", "vrchat.tsv"}) {
+            lines.clear();
+            if (!read_lines(data + "/" + name, &lines)) fail("cannot read " + data + "/" + name);
+            add_word_list(entries, static_cast<std::uint16_t>(noun - features.begin()), lines, name);
+        }
     }
 
     const std::size_t count = entries.size();

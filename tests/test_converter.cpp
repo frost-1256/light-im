@@ -1,5 +1,6 @@
 #include "dict_fixture.h"
 #include "lightim/learning.h"
+#include "lightim/number.h"
 #include "lightim/romaji.h"
 #include "lightim/typo.h"
 
@@ -105,4 +106,41 @@ DICT_TEST(typo_real_corrections) {
     // Correct input is left alone.
     auto none = typo::correct(c, "kyouhaiitenkidesune", typo::kKanaMargin, std::chrono::milliseconds(2000));
     CHECK(!none.has_value());
+}
+
+TEST(number_readings) {
+    auto p = number::parse_prefixes("さんぜんにひゃくえん");
+    CHECK(!p.empty());
+    CHECK_EQ(p.back().value, std::uint64_t(3200));
+    CHECK_EQ(p.back().len, std::string("さんぜんにひゃく").size());
+    CHECK_EQ(number::to_kanji(3200), std::string("三千二百"));
+    CHECK_EQ(number::to_kanji(120000000), std::string("一億二千万"));
+    CHECK_EQ(number::to_arabic_big(100000), std::string("10万"));
+    CHECK_EQ(number::to_arabic_big(120000000), std::string("1億2000万"));
+    CHECK_EQ(number::to_arabic_big(9999), std::string());
+    CHECK_EQ(number::counter_variant("三階"), std::string("3階"));
+    CHECK_EQ(number::counter_variant("三重"), std::string());
+}
+
+// Context rules, numbers, sentence-start penalties and colloquial endings
+// (ported from sweet-ime): each of these converted wrongly before.
+DICT_TEST(converter_real_heuristics) {
+    const Dictionary* d = real_dict();
+    if (!d) return;
+    Converter c(*d);
+    auto b = [&](const char* kana) { return c.convert_best(kana).surface(); };
+    CHECK_EQ(b("あめがふるそうです"), std::string("雨が降るそうです"));
+    CHECK_EQ(b("じゅうまんえん"), std::string("10万円"));
+    CHECK_EQ(b("はっせんえん"), std::string("8000円"));
+    CHECK_EQ(b("にじゅうごびょう"), std::string("25秒"));
+    CHECK_EQ(b("さんがつじゅうごにち"), std::string("3月15日"));
+    CHECK_EQ(b("くるじゃん"), std::string("来るじゃん"));
+    CHECK_EQ(b("いくさー"), std::string("行くさー"));
+    CHECK_EQ(b("きほんかのように"), std::string("基本かのように"));
+    CHECK_EQ(b("だいじょうぶか"), std::string("大丈夫か"));
+    CHECK_EQ(b("がくしゅう、どう？"), std::string("学習、どう？"));
+    CHECK_EQ(b("まじか？"), std::string("まじか？"));
+    CHECK_EQ(b("こんにちわ"), std::string("こんにちは"));
+    CHECK_EQ(b("てすとあああ"), std::string("テストあああ"));
+    CHECK_EQ(b("もとにもどして"), std::string("元に戻して"));
 }
