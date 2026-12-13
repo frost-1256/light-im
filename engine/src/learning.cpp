@@ -3,8 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
-#include <fstream>
-#include <sstream>
+#include <string>
 
 namespace lightim {
 namespace {
@@ -34,21 +33,26 @@ bool valid_field(std::string_view s) {
 
 bool UserHistory::load(const std::string& path) {
     path_ = path;
-    std::ifstream in(path, std::ios::binary);
-    if (!in) {
-        // A missing file is an empty history; anything else must not be
-        // overwritten.
-        std::FILE* f = std::fopen(path.c_str(), "rb");
-        if (f) {
-            std::fclose(f);
-            unreadable_ = true;
-            return false;
-        }
-        return true;
+    // stdio rather than iostreams keeps the engine free of the C++ locale
+    // machinery, which matters when libstdc++ is linked in statically.
+    std::FILE* in = std::fopen(path.c_str(), "rb");
+    if (!in) return true;  // a missing file is an empty history
+    std::string data;
+    char buf[65536];
+    for (std::size_t n; (n = std::fread(buf, 1, sizeof buf, in)) > 0;) data.append(buf, n);
+    const bool failed = std::ferror(in) != 0;
+    std::fclose(in);
+    if (failed) {
+        // Anything that cannot be read must not be overwritten.
+        unreadable_ = true;
+        return false;
     }
-    std::string line;
-    while (std::getline(in, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
+    std::string_view all(data);
+    while (!all.empty()) {
+        std::size_t nl = all.find('\n');
+        std::string_view line = all.substr(0, nl);
+        all = nl == std::string_view::npos ? std::string_view() : all.substr(nl + 1);
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
         std::string_view rest(line);
         std::string_view f[6];
         int n = 0;
@@ -81,17 +85,25 @@ bool UserHistory::load(const std::string& path) {
 
 bool UserHistory::save() {
     if (path_.empty() || unreadable_) return false;
-    std::ostringstream ss;
+    std::string data;
     for (const auto& kv : entries_)
-        for (const auto& e : kv.second)
-            ss << kv.first << '\t' << e.surface << '\t' << e.lid << '\t' << e.rid << '\t' << e.count << '\t'
-               << e.last << '\n';
+        for (const auto& e : kv.second) {
+            data += kv.first;
+            data += '\t';
+            data += e.surface;
+            for (std::uint64_t v : {std::uint64_t{e.lid}, std::uint64_t{e.rid}, std::uint64_t{e.count}, e.last}) {
+                data += '\t';
+                data += std::to_string(v);
+            }
+            data += '\n';
+        }
     std::string tmp = path_ + ".tmp";
-    {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out) return false;
-        std::string data = ss.str();
-        if (!out.write(data.data(), static_cast<std::streamsize>(data.size()))) return false;
+    std::FILE* out = std::fopen(tmp.c_str(), "wb");
+    if (!out) return false;
+    const bool written = std::fwrite(data.data(), 1, data.size(), out) == data.size();
+    if (std::fclose(out) != 0 || !written) {
+        std::remove(tmp.c_str());
+        return false;
     }
     if (std::rename(tmp.c_str(), path_.c_str()) != 0) return false;
     dirty_ = false;

@@ -3,6 +3,10 @@
 add_library(lightim MODULE lightim.cpp)
 set_target_properties(lightim PROPERTIES PREFIX "" CXX_VISIBILITY_PRESET hidden)
 target_link_libraries(lightim PRIVATE lightim_engine Fcitx5::Core)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND NOT APPLE)
+    target_link_options(lightim PRIVATE -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/lightim.map)
+    set_property(TARGET lightim APPEND PROPERTY LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/lightim.map)
+endif()
 
 configure_file(lightim-addon.conf.in ${CMAKE_CURRENT_BINARY_DIR}/lightim-addon.conf @ONLY)
 # Fcitx5Utils says where fcitx5 looks for addons (for example
@@ -34,4 +38,12 @@ if(LIGHTIM_BUILD_TESTS AND LIGHTIM_MOZC_DIR)
         add_dependencies(test_fcitx5 lightim dictionary)
         add_test(NAME fcitx5 COMMAND test_fcitx5)
     endif()
+endif()
+
+# Memory, start-up and per-key timing of an fcitx5 addon (light-im or any
+# other input method), with fcitx5 run in-process. See docs/LIGHTWEIGHT.md.
+find_package(Fcitx5ModuleTestFrontend QUIET)
+if(TARGET Fcitx5::Module::TestFrontend)
+    add_executable(bench_fcitx5 ${PROJECT_SOURCE_DIR}/tools/bench/bench_fcitx5.cpp)
+    target_link_libraries(bench_fcitx5 PRIVATE Fcitx5::Core Fcitx5::Module::TestFrontend)
 endif()

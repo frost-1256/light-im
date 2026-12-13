@@ -44,6 +44,43 @@ bool kanji_or_katakana(std::string_view s) {
 
 bool is_katakana_char(char32_t c) { return (c >= U'ァ' && c <= U'ヺ') || c == U'ー'; }
 
+// The best way into one lattice position, per left POS id. Nodes that start
+// at the same place with the same left id (most nouns share one) have the
+// same best predecessor, so it is worked out once per id.
+class LidMemo {
+public:
+    // Forgets every id; call when the position changes.
+    void reset(std::size_t dim) {
+        if (stamp_.size() < dim) {
+            stamp_.assign(dim, 0);
+            best_.resize(dim);
+            prev_.resize(dim);
+        }
+        if (++gen_ == 0) {
+            std::fill(stamp_.begin(), stamp_.end(), 0);
+            gen_ = 1;
+        }
+    }
+    bool get(std::uint16_t lid, std::int32_t* best, std::uint32_t* prev) const {
+        if (lid >= stamp_.size() || stamp_[lid] != gen_) return false;
+        *best = best_[lid];
+        *prev = prev_[lid];
+        return true;
+    }
+    void put(std::uint16_t lid, std::int32_t best, std::uint32_t prev) {
+        if (lid >= stamp_.size()) return;
+        stamp_[lid] = gen_;
+        best_[lid] = best;
+        prev_[lid] = prev;
+    }
+
+private:
+    std::vector<std::uint32_t> stamp_;
+    std::vector<std::int32_t> best_;
+    std::vector<std::uint32_t> prev_;
+    std::uint32_t gen_ = 0;
+};
+
 }  // namespace
 
 std::string Conversion::surface() const {
@@ -579,12 +616,19 @@ void Converter::build(Lattice& lat, std::string_view text, const std::vector<std
 
 void Converter::viterbi(Lattice& lat) const {
     const std::size_t len = lat.text.size();
+    thread_local LidMemo memo;
     for (std::size_t pos = 0; pos <= len; ++pos) {
         if (lat.begins[pos].empty() || lat.ends[pos].empty()) continue;
+        memo.reset(dict_.pos_count());
         for (std::uint32_t id : lat.begins[pos]) {
             Node& node = lat.nodes[id];
             std::int32_t best = kInf;
             std::uint32_t best_prev = kNone;
+            if (memo.get(node.lid, &best, &best_prev)) {
+                node.best = best == kInf ? kInf : sat_add(best, node.wcost);
+                node.prev = best_prev;
+                continue;
+            }
             for (std::uint32_t pid : lat.ends[pos]) {
                 const Node& prev = lat.nodes[pid];
                 if (prev.best == kInf) continue;
@@ -594,6 +638,7 @@ void Converter::viterbi(Lattice& lat) const {
                     best_prev = pid;
                 }
             }
+            memo.put(node.lid, best, best_prev);
             node.best = best == kInf ? kInf : sat_add(best, node.wcost);
             node.prev = best_prev;
         }
@@ -828,6 +873,8 @@ std::int32_t Converter::path_cost(std::string_view reading) const {
     const std::size_t len = reading.size();
     std::vector<std::vector<Pred>> ends(len + 1);
     ends[0].push_back({0, 0});
+    thread_local LidMemo memo;
+    std::size_t memo_at = SIZE_MAX;
     // Nodes are emitted in order of their start, so every predecessor of a
     // node is final when the node is scored.
     enumerate_nodes(dict_, *tables_, learning() ? history_ : nullptr, reading, {},
@@ -835,8 +882,16 @@ std::int32_t Converter::path_cost(std::string_view reading) const {
                         std::string_view, bool, bool) {
                         const auto& preds = ends[s];
                         if (preds.empty()) return;
+                        if (s != memo_at) {
+                            memo.reset(dict_.pos_count());
+                            memo_at = s;
+                        }
                         std::int32_t best = kInf;
-                        for (const auto& p : preds) best = std::min(best, sat_add(p.best, dict_.connection(p.rid, lid)));
+                        std::uint32_t unused;
+                        if (!memo.get(lid, &best, &unused)) {
+                            for (const auto& p : preds) best = std::min(best, sat_add(p.best, dict_.connection(p.rid, lid)));
+                            memo.put(lid, best, 0);
+                        }
                         if (best == kInf) return;
                         best = sat_add(best, cost);
                         auto& list = ends[e];

@@ -3,6 +3,7 @@
 # with IBus's own panel. Only APIs in IBus 1.5.19 (RHEL 8) are used.
 add_executable(ibus-engine-lightim lightim_ibus.cpp)
 target_link_libraries(ibus-engine-lightim PRIVATE lightim_engine PkgConfig::IBUS)
+lightim_static_runtime(ibus-engine-lightim)
 
 set(LIGHTIM_IBUS_EXEC "${CMAKE_INSTALL_FULL_LIBEXECDIR}/ibus-engine-lightim")
 configure_file(lightim.xml.in ${CMAKE_CURRENT_BINARY_DIR}/lightim.xml @ONLY)
@@ -24,4 +25,8 @@ if(LIGHTIM_BUILD_TESTS AND LIGHTIM_MOZC_DIR)
                          $<TARGET_FILE:test_ibus> ${CMAKE_BINARY_DIR}/system.dict
                          ${CMAKE_CURRENT_BINARY_DIR}/lightim.xml)
     endif()
+    # Memory and CPU of an IBus engine while it types a corpus (any engine,
+    # see tools/bench/bench_ibus.sh). Not a test; run it by hand.
+    add_executable(bench_ibus ${PROJECT_SOURCE_DIR}/tools/bench/bench_ibus.cpp)
+    target_link_libraries(bench_ibus PRIVATE PkgConfig::IBUS)
 endif()

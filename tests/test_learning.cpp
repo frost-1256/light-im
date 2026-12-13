@@ -54,3 +54,15 @@ TEST(learning_bad_lines_are_skipped) {
     std::remove(path.c_str());
     rmdir(dir);
 }
+
+TEST(learning_unreadable_history_is_not_overwritten) {
+    char tmpl[] = "/tmp/lightim-test-XXXXXX";
+    char* dir = mkdtemp(tmpl);
+    if (!dir) return;
+    // A directory opens but cannot be read.
+    UserHistory h;
+    CHECK(!h.load(dir));
+    h.learn("かな", "仮名", 1, 1);
+    CHECK(!h.save());
+    rmdir(dir);
+}
