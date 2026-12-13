@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- IBus component for light-im. CMake fills in the @...@ values. -->
+<component>
+    <name>org.freedesktop.IBus.LightIm</name>
+    <description>light-im</description>
+    <exec>@LIGHTIM_IBUS_EXEC@ --ibus</exec>
+    <version>@PROJECT_VERSION@</version>
+    <author>light-im contributors</author>
+    <license>MIT</license>
+    <homepage>https://github.com/frost-1256/light-im</homepage>
+    <textdomain>light-im</textdomain>
+    <engines>
+        <engine>
+            <name>lightim</name>
+            <language>ja</language>
+            <license>MIT</license>
+            <author>light-im contributors</author>
+            <layout>default</layout>
+            <longname>light-im</longname>
+            <description>Japanese input method</description>
+            <rank>50</rank>
+            <symbol>あ</symbol>
+        </engine>
+    </engines>
+</component>

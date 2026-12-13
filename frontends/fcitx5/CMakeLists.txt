@@ -5,10 +5,18 @@ set_target_properties(lightim PROPERTIES PREFIX "" CXX_VISIBILITY_PRESET hidden)
 target_link_libraries(lightim PRIVATE lightim_engine Fcitx5::Core)
 
 configure_file(lightim-addon.conf.in ${CMAKE_CURRENT_BINARY_DIR}/lightim-addon.conf @ONLY)
-install(TARGETS lightim DESTINATION ${CMAKE_INSTALL_LIBDIR}/fcitx5)
+# Fcitx5Utils says where fcitx5 looks for addons (for example
+# /usr/lib64/fcitx5 on RHEL) when installing to fcitx5's own prefix.
+if(NOT FCITX_INSTALL_ADDONDIR)
+    set(FCITX_INSTALL_ADDONDIR ${CMAKE_INSTALL_FULL_LIBDIR}/fcitx5)
+endif()
+if(NOT FCITX_INSTALL_PKGDATADIR)
+    set(FCITX_INSTALL_PKGDATADIR ${CMAKE_INSTALL_FULL_DATADIR}/fcitx5)
+endif()
+install(TARGETS lightim DESTINATION ${FCITX_INSTALL_ADDONDIR})
 install(FILES ${CMAKE_CURRENT_BINARY_DIR}/lightim-addon.conf
-        DESTINATION ${CMAKE_INSTALL_DATADIR}/fcitx5/addon RENAME lightim.conf)
-install(FILES lightim.conf DESTINATION ${CMAKE_INSTALL_DATADIR}/fcitx5/inputmethod)
+        DESTINATION ${FCITX_INSTALL_PKGDATADIR}/addon RENAME lightim.conf)
+install(FILES lightim.conf DESTINATION ${FCITX_INSTALL_PKGDATADIR}/inputmethod)
 
 # An end-to-end test that runs fcitx5 in-process with its test front end and
 # types into light-im. Needs the dictionary and fcitx5's testing addons.

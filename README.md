@@ -3,8 +3,9 @@
 A light Japanese input method for Linux, written in C++17. The conversion
 engine is a port of [Sweet IME](https://github.com/frost-1256/sweet-ime)'s
 engine (romaji input, Mozc-dictionary lattice conversion with bunsetsu,
-learning, and typo correction at conversion time). The first front end is
-fcitx5; the engine has no front-end dependency so IBus can follow.
+learning, and typo correction at conversion time). It has two front ends,
+fcitx5 and IBus, which share the engine; the input behaviour lives in the
+engine so both act the same.
 
 The plan and its decisions are in `docs/PLAN.md`.
 
@@ -17,14 +18,18 @@ cmake -S . -B build -DCMAKE_INSTALL_PREFIX=/usr \
 cmake --build build
 ctest --test-dir build --output-on-failure
 sudo cmake --install build                  # fcitx5 addon, system.dict, light-cli
-fcitx5 -r                                   # restart fcitx5, then add light-im in fcitx5-configtool
+fcitx5 -r                                   # fcitx5: restart, then add light-im in fcitx5-configtool
+ibus restart                                # IBus: restart, then add light-im (Japanese) in the settings
 ```
 
-Needs CMake 3.16+, a C++17 compiler (GCC 8+ or Clang 7+), and for the
-fcitx5 front end the Fcitx5Core development files (5.0+) and
-extra-cmake-modules. `-DLIGHTIM_FCITX5=OFF` builds the engine and tools only.
-The prefix must be the one fcitx5 was installed to (usually `/usr`), or
-fcitx5 will not find the addon.
+Needs CMake 3.16+ and a C++17 compiler (GCC 8+ or Clang 7+). Each front end
+is built when its development files are found: Fcitx5Core 5.0+ (with
+extra-cmake-modules) for fcitx5, and ibus-1.0 1.5.19+ (with pkg-config) for
+IBus. `-DLIGHTIM_FCITX5=ON|OFF` and `-DLIGHTIM_IBUS=ON|OFF` force either.
+The oldest targets are RHEL 8 and 9; their standard input framework is IBus,
+and fcitx5 is not packaged for them.
+The prefix must be the one fcitx5 and IBus were installed to (usually
+`/usr`), or they will not find light-im.
 
 ## Try it without fcitx5
 
