@@ -18,6 +18,7 @@
 //               stem followed by the reading's last characters
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -100,11 +101,14 @@ public:
 
     int connection(std::uint16_t rid, std::uint16_t lid) const {
         if (rid >= dim_ || lid >= dim_) return 0;
-        const std::size_t w = static_cast<std::size_t>(rid) * words_per_row_ + (lid >> 6);
-        const std::uint64_t bits = mat_bits_[w];
-        const std::uint64_t below = bits & ((std::uint64_t(1) << (lid & 63)) - 1);
-        if (!((bits >> (lid & 63)) & 1)) return mat_mode_[rid];
-        return mat_values_[mat_row_[rid] + mat_rank_[w] + popcount64(below)];
+        // A small cache in front of the compressed matrix, as Mozc's
+        // connector has: the lattice asks for the same pairs again and
+        // again, and a hit costs one load instead of four.
+        const std::uint32_t key = (static_cast<std::uint32_t>(rid) << 16) | lid;
+        auto& slot = cache_[(key * 2654435761u) >> (32 - kCacheBits)];
+        const std::uint64_t v = slot.load(std::memory_order_relaxed);
+        if ((v >> 32) == key + 1u) return static_cast<std::int16_t>(static_cast<std::uint16_t>(v));
+        return connection_miss(slot, key, rid, lid);
     }
     std::uint16_t meta(std::uint16_t id) const { return id < dim_ ? meta_[id] : 0; }
     PosClass pos_class(std::uint16_t id) const {
@@ -127,11 +131,24 @@ public:
 private:
     Dictionary();
     bool init(std::string* error);
+    int connection_miss(std::atomic<std::uint64_t>& slot, std::uint32_t key, std::uint16_t rid,
+                        std::uint16_t lid) const;
+    int matrix_cost(std::uint16_t rid, std::uint16_t lid) const {
+        const std::size_t w = static_cast<std::size_t>(rid) * words_per_row_ + (lid >> 6);
+        const std::uint64_t bits = mat_bits_[w];
+        if (!((bits >> (lid & 63)) & 1)) return mat_mode_[rid];
+        const std::uint64_t below = bits & ((std::uint64_t(1) << (lid & 63)) - 1);
+        return mat_values_[mat_row_[rid] + mat_rank_[w] + popcount64(below)];
+    }
     void for_each(std::string_view reading, void (*cb)(void*, const Entry&), void* ctx) const;
-    // Codes `reading` as the keys are coded. False if it cannot be a key.
-    bool encode(std::string_view reading, std::string* out) const;
-    // Finds the coded key; *dead is set when no key starts with it.
-    bool find(const std::string& key, const unsigned char** entries, std::uint32_t* count, bool* dead) const;
+    // Codes `reading` as the keys are coded, at out[*len], and moves *len
+    // on. `out` has room for 1.5 times the reading.
+    void encode(std::string_view reading, unsigned char* out, std::size_t* len) const;
+    // Finds the coded key; *dead is set when no key starts with it. With
+    // `resume`, the key is >= the last one looked up on this thread and the
+    // scan carries on from where that one stopped.
+    bool find(const unsigned char* key, std::size_t len, bool resume, const unsigned char** entries,
+              std::uint32_t* count, bool* dead) const;
     // Without -mpopcnt, __builtin_popcountll is a libgcc call; this is
     // faster on every x86-64 and needs no CPU feature.
     static int popcount64(std::uint64_t v) {
@@ -167,6 +184,8 @@ private:
     const std::uint64_t* mat_bits_ = nullptr;
     const std::uint16_t* mat_rank_ = nullptr;
     const std::int16_t* mat_values_ = nullptr;
+    static constexpr int kCacheBits = 14;  // 16384 slots, 128 KiB
+    std::unique_ptr<std::atomic<std::uint64_t>[]> cache_;
     const unsigned char* blocks_ = nullptr;
     std::size_t block_count_ = 0;
     const unsigned char* keys_ = nullptr;

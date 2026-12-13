@@ -31,6 +31,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <cstdint>
 #include <map>
 #include <string>
 #include <vector>
@@ -146,8 +147,45 @@ void report(const char* stage) {
     if (n)
         std::printf(" | %d helper(s) rss=%ld pss=%ld anon=%ld file=%ld private=%ld KiB", n, helpers.rss,
                     helpers.pss, helpers.pss_anon, helpers.pss_file, helpers.priv);
-    std::printf(" | total pss=%ld KiB\n", self.pss + helpers.pss);
+    rusage ru{};
+    getrusage(RUSAGE_SELF, &ru);
+    std::printf(" | total pss=%ld KiB | faults minor=%ld major=%ld\n", self.pss + helpers.pss, ru.ru_minflt,
+                ru.ru_majflt);
     std::fflush(stdout);
+}
+
+// With BENCH_PAGEMAP=<part of a file name> set, prints how many pages of
+// that mapped file are present, per 256 KiB of the file, to see which parts
+// of a dictionary a session touches.
+void report_pages() {
+    const char* want = std::getenv("BENCH_PAGEMAP");
+    if (!want) return;
+    std::ifstream maps("/proc/self/maps");
+    std::string line;
+    std::FILE* pm = std::fopen("/proc/self/pagemap", "rb");
+    if (!pm) return;
+    const long page = sysconf(_SC_PAGESIZE);
+    while (std::getline(maps, line)) {
+        if (line.find(want) == std::string::npos) continue;
+        unsigned long lo, hi, off;
+        if (std::sscanf(line.c_str(), "%lx-%lx %*s %lx", &lo, &hi, &off) != 3) continue;
+        std::printf("pages %s (offset %lu)\n", line.substr(line.rfind(' ') + 1).c_str(), off);
+        const unsigned long chunk = 256 * 1024;
+        long total = 0;
+        for (unsigned long a = lo; a < hi; a += chunk) {
+            int present = 0;
+            for (unsigned long b = a; b < std::min(hi, a + chunk); b += page) {
+                std::uint64_t e = 0;
+                if (std::fseek(pm, static_cast<long>(b / page * 8), SEEK_SET) == 0 && std::fread(&e, 8, 1, pm) == 1 &&
+                    (e >> 63))
+                    ++present;
+            }
+            total += present;
+            std::printf("%lu:%d ", (a - lo + off) / 1024, present);
+        }
+        std::printf("\npages present %ld (%ld KiB)\n", total, total * page / 1024);
+    }
+    std::fclose(pm);
 }
 
 using Clock = std::chrono::steady_clock;
@@ -240,6 +278,7 @@ void run(EventDispatcher* dispatcher, Instance* instance, const Opts& o) {
         double wall = std::chrono::duration<double>(Clock::now() - w0).count();
         double cpu = cpu_seconds() + helper_cpu_seconds() - cpu0;
         report("after-typing");
+        report_pages();
         std::printf("typed %zu sentences, %zu keys: wall=%.2fs cpu=%.2fs cpu/key=%.1fus\n", lines.size() * o.repeat,
                     keys, wall, cpu, cpu * 1e6 / keys);
         stats("romaji", romaji_us);

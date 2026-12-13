@@ -28,6 +28,10 @@ constexpr std::size_t kBlockKeys = 32;     // keys per front-coded block
 constexpr std::size_t kBlockSize = 16;     // u8 head[8], u32 key_off, u32 entry_off
 constexpr std::size_t kMaxCharset = 254;   // one-byte codes 1..254
 constexpr unsigned char kEscape = 0xff;    // followed by the character's UTF-8
+constexpr std::size_t kMaxReadingBytes = 255;
+// A coded key is at most 1.5 times its reading: an escaped character takes
+// one byte more than its UTF-8, which is two bytes or more.
+constexpr std::size_t kMaxKeyBytes = kMaxReadingBytes * 3 / 2 + 1;
 
 // Surface kinds (low two bits of the surface tag).
 enum : std::uint32_t { kSameAsReading = 0, kKatakana = 1, kStemAndTail = 2 };
@@ -88,7 +92,7 @@ void put_varint(std::string& out, std::uint32_t v) {
 }
 
 // Reads a varint from [p, end); returns false when it runs past the end.
-bool get_varint(const unsigned char*& p, const unsigned char* end, std::uint32_t* v) {
+bool get_varint_long(const unsigned char*& p, const unsigned char* end, std::uint32_t* v) {
     std::uint32_t r = 0;
     for (int shift = 0; shift < 35; shift += 7) {
         if (p >= end) return false;
@@ -102,6 +106,14 @@ bool get_varint(const unsigned char*& p, const unsigned char* end, std::uint32_t
     return false;
 }
 
+inline bool get_varint(const unsigned char*& p, const unsigned char* end, std::uint32_t* v) {
+    if (p < end && *p < 0x80) {
+        *v = *p++;
+        return true;
+    }
+    return get_varint_long(p, end, v);
+}
+
 std::uint32_t zigzag(std::int32_t v) {
     return (static_cast<std::uint32_t>(v) << 1) ^ static_cast<std::uint32_t>(v >> 31);
 }
@@ -109,15 +121,25 @@ std::int32_t unzigzag(std::uint32_t v) { return static_cast<std::int32_t>(v >> 1
 
 bool starts_with(std::string_view s, std::string_view p) { return s.substr(0, p.size()) == p; }
 
-// Hiragana -> katakana for the "katakana of the reading" surfaces.
-void to_katakana(std::string_view s, std::string* out) {
-    out->clear();
-    std::size_t i = 0;
+// Hiragana -> katakana for the "katakana of the reading" surfaces, into
+// `out`, which holds at least s.size() bytes (both are three bytes long in
+// UTF-8). Returns the length.
+std::size_t to_katakana(std::string_view s, char* out) {
+    std::size_t n = 0, i = 0;
     while (i < s.size()) {
+        const std::size_t at = i;
         char32_t c = utf8::next(s, i);
-        if ((c >= U'ぁ' && c <= U'ゖ') || c == U'ゝ' || c == U'ゞ') c += 0x60;
-        utf8::append(*out, c);
+        if (((c >= U'ぁ' && c <= U'ゖ') || c == U'ゝ' || c == U'ゞ') && i - at == 3) {
+            c += 0x60;
+            out[n++] = static_cast<char>(0xe0 | (c >> 12));
+            out[n++] = static_cast<char>(0x80 | ((c >> 6) & 0x3f));
+            out[n++] = static_cast<char>(0x80 | (c & 0x3f));
+        } else {
+            std::memcpy(out + n, s.data() + at, i - at);
+            n += i - at;
+        }
     }
+    return n;
 }
 
 // The last `chars` characters of `s`.
@@ -131,6 +153,17 @@ std::string_view tail_chars(std::string_view s, std::size_t chars) {
     return s.substr(i);
 }
 
+// Eight bytes read as a big-endian number, so that numbers compare as the
+// bytes do.
+std::uint64_t be64(const unsigned char* p) {
+    std::uint64_t v;
+    std::memcpy(&v, p, 8);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    v = __builtin_bswap64(v);
+#endif
+    return v;
+}
+
 int compare(const unsigned char* a, std::size_t al, const unsigned char* b, std::size_t bl) {
     int c = std::memcmp(a, b, std::min(al, bl));
     if (c) return c;
@@ -139,15 +172,26 @@ int compare(const unsigned char* a, std::size_t al, const unsigned char* b, std:
 
 std::atomic<std::uint64_t> g_serial{1};
 
-// The last coded prefix that no key starts with, per thread. The converter
-// looks up text[pos, pos+1], text[pos, pos+2], ... so once a prefix is dead
-// every longer reading from the same position is answered without touching
-// the dictionary.
-struct DeadPrefix {
+// Per-thread state of the last lookup. The converter looks up
+// text[pos, pos+1], text[pos, pos+2], ... and each reading extends the one
+// before, so the coding is extended rather than redone, the scan of the
+// sorted keys carries on from where the last one stopped, and once no key
+// starts with the coded reading every longer one is answered at once.
+struct Cursor {
     std::uint64_t serial = 0;
-    std::string key;
+    char raw[kMaxReadingBytes];  // the last reading
+    std::size_t raw_len = 0;
+    unsigned char key[kMaxKeyBytes];  // its coding
+    std::size_t key_len = 0;
+    bool dead = false;  // no key starts with `key`
+    // Where the scan for `key` stopped: block, key index in the block (the
+    // first key >= `key`, or the block size when all were smaller), and the
+    // key and entry offsets of that key.
+    bool scan = false;
+    std::size_t block = 0, index = 0;
+    std::uint32_t key_off = 0, entry_off = 0;
 };
-thread_local DeadPrefix t_dead;
+thread_local Cursor t_cursor;
 
 }  // namespace
 
@@ -193,7 +237,10 @@ std::uint16_t classify_meta(std::string_view feature) {
     return meta;
 }
 
-Dictionary::Dictionary() : serial_(g_serial.fetch_add(1)) {}
+Dictionary::Dictionary()
+    : serial_(g_serial.fetch_add(1)), cache_(new std::atomic<std::uint64_t>[std::size_t(1) << kCacheBits]) {
+    for (std::size_t i = 0; i < (std::size_t(1) << kCacheBits); ++i) cache_[i].store(0, std::memory_order_relaxed);
+}
 
 Dictionary::~Dictionary() {
 #ifdef LIGHTIM_HAVE_MMAP
@@ -215,14 +262,12 @@ std::unique_ptr<Dictionary> Dictionary::open(const std::string& path, std::strin
         if (error) *error = "cannot read " + path;
         return nullptr;
     }
-    void* p = mmap(nullptr, static_cast<std::size_t>(st.st_size), PROT_READ, MAP_SHARED, fd, 0);
+    void* p = mmap(nullptr, static_cast<std::size_t>(st.st_size), PROT_READ, MAP_PRIVATE, fd, 0);
     ::close(fd);
     if (p == MAP_FAILED) {
         if (error) *error = "cannot map " + path;
         return nullptr;
     }
-    // Lookups jump around the file; read ahead nothing.
-    madvise(p, static_cast<std::size_t>(st.st_size), MADV_RANDOM);
     d->map_ = p;
     d->map_len_ = static_cast<std::size_t>(st.st_size);
     d->data_ = static_cast<const unsigned char*>(p);
@@ -280,6 +325,7 @@ bool Dictionary::init(std::string* error) {
     entries_len_ = h(kOffEntriesLen);
     const std::size_t value_count = h(kOffMatValueCount);
     if (dim_ == 0 || dim_ > 65535) return fail("POS count");
+    if (max_reading_bytes_ > kMaxReadingBytes) return fail("reading length");
     if (h(kOffUnk) >= dim_) return fail("unknown POS id");
     unk_id_ = static_cast<std::uint16_t>(h(kOffUnk));
     if (charset_count_ > kMaxCharset) return fail("charset");
@@ -333,6 +379,14 @@ bool Dictionary::init(std::string* error) {
     return true;
 }
 
+int Dictionary::connection_miss(std::atomic<std::uint64_t>& slot, std::uint32_t key, std::uint16_t rid,
+                                std::uint16_t lid) const {
+    const int cost = matrix_cost(rid, lid);
+    slot.store((static_cast<std::uint64_t>(key + 1u) << 32) | static_cast<std::uint16_t>(cost),
+               std::memory_order_relaxed);
+    return cost;
+}
+
 std::string_view Dictionary::feature(std::uint16_t id) const {
     return id < features_.size() ? features_[id] : std::string_view();
 }
@@ -343,39 +397,42 @@ int Dictionary::pos_id(std::string_view feature) const {
     return -1;
 }
 
-bool Dictionary::encode(std::string_view reading, std::string* out) const {
-    out->clear();
+void Dictionary::encode(std::string_view reading, unsigned char* out, std::size_t* len) const {
+    std::size_t n = *len;
     std::size_t i = 0;
     while (i < reading.size()) {
         std::size_t at = i;
         char32_t c = utf8::next(reading, i);
         if (c >= 0x3000 && c <= 0x30ff && kana_code_[c - 0x3000]) {
-            out->push_back(static_cast<char>(kana_code_[c - 0x3000]));
+            out[n++] = kana_code_[c - 0x3000];
             continue;
         }
         const std::uint32_t* end = charset_ + charset_count_;
         const std::uint32_t* it = std::lower_bound(charset_, end, static_cast<std::uint32_t>(c));
         if (it != end && *it == c) {
-            out->push_back(static_cast<char>(1 + (it - charset_)));
+            out[n++] = static_cast<unsigned char>(1 + (it - charset_));
         } else {
-            out->push_back(static_cast<char>(kEscape));
-            out->append(reading.substr(at, i - at));
+            out[n++] = kEscape;
+            std::memcpy(out + n, reading.data() + at, i - at);
+            n += i - at;
         }
     }
-    return true;
+    *len = n;
 }
 
-bool Dictionary::find(const std::string& key, const unsigned char** entries, std::uint32_t* count,
-                      bool* dead) const {
+bool Dictionary::find(const unsigned char* q, std::size_t ql, bool resume, const unsigned char** entries,
+                      std::uint32_t* count, bool* dead) const {
+    Cursor& cs = t_cursor;
     *dead = false;
+    const bool resumable = resume && cs.scan;
+    cs.scan = false;
     if (block_count_ == 0) {
         *dead = true;
         return false;
     }
-    const auto* q = reinterpret_cast<const unsigned char*>(key.data());
-    const std::size_t ql = key.size();
     unsigned char q8[8] = {0};
     std::memcpy(q8, q, std::min<std::size_t>(ql, 8));
+    const std::uint64_t qhead = be64(q8);
     const unsigned char* kend = keys_ + keys_len_;
     const unsigned char* eend = entries_ + entries_len_;
     // The first key of block b, decoded in place (it is stored whole).
@@ -388,38 +445,89 @@ bool Dictionary::find(const std::string& key, const unsigned char** entries, std
     };
     // Compares the query with block b's head: <0, 0 or >0.
     auto cmp_head = [&](std::size_t b) {
-        int c = std::memcmp(q8, blocks_ + b * kBlockSize, 8);
-        if (c) return c;
+        const std::uint64_t h = be64(blocks_ + b * kBlockSize);
+        if (qhead != h) return qhead < h ? -1 : 1;
         const unsigned char* hp;
         std::uint32_t hl;
         if (!head(b, &hp, &hl)) return -1;
         return compare(q, ql, hp, hl);
     };
-    // Last block whose head <= query.
-    std::size_t lo = 0, hi = block_count_;
-    while (hi - lo > 1) {
-        std::size_t mid = (lo + hi) / 2;
-        if (cmp_head(mid) >= 0) lo = mid;
-        else hi = mid;
+    // Last block in [lo, hi) whose head <= query, given head(lo) <= query.
+    auto last_le = [&](std::size_t lo, std::size_t hi) {
+        while (hi - lo > 1) {
+            std::size_t mid = (lo + hi) / 2;
+            if (cmp_head(mid) >= 0) lo = mid;
+            else hi = mid;
+        }
+        return lo;
+    };
+    std::size_t lo, i = 0;
+    const unsigned char* p;
+    const unsigned char* e;
+    if (resumable && !(cs.block + 1 < block_count_ && cmp_head(cs.block + 1) >= 0)) {
+        // Still in the block where the last scan stopped: carry on there.
+        lo = cs.block;
+        i = cs.index;
+        p = keys_ + cs.key_off;
+        e = entries_ + cs.entry_off;
+    } else {
+        if (resumable) {
+            // Further on: gallop from the next block.
+            std::size_t from = cs.block + 1, step = 1;
+            while (from + step < block_count_ && cmp_head(from + step) >= 0) {
+                from += step;
+                step <<= 1;
+            }
+            lo = last_le(from, std::min(from + step, block_count_));
+        } else {
+            lo = cmp_head(0) >= 0 ? last_le(0, block_count_) : 0;
+        }
+        p = keys_ + rd32(blocks_ + lo * kBlockSize + 8);
+        e = entries_ + rd32(blocks_ + lo * kBlockSize + 12);
     }
-    const unsigned char* p = keys_ + rd32(blocks_ + lo * kBlockSize + 8);
-    const unsigned char* e = entries_ + rd32(blocks_ + lo * kBlockSize + 12);
     const std::size_t n = std::min(kBlockKeys, key_count_ - lo * kBlockKeys);
-    unsigned char cur[256];
-    std::size_t cur_len = 0;
-    for (std::size_t i = 0; i < n; ++i) {
+    auto save = [&](std::size_t at, const unsigned char* kp, const unsigned char* ep) {
+        cs.scan = true;
+        cs.block = lo;
+        cs.index = at;
+        cs.key_off = static_cast<std::uint32_t>(kp - keys_);
+        cs.entry_off = static_cast<std::uint32_t>(ep - entries_);
+    };
+    // Keys are sorted, so a key's place against the query mostly follows
+    // from how much it shares with the key before it. `m` is how far the key
+    // before agreed with the query, which it was smaller than: a key that
+    // shares more is smaller too, one that shares less is past the query,
+    // and only one that shares exactly `m` needs its own bytes compared. On
+    // resuming, the key where the last scan stopped agrees with the last
+    // query, a prefix of this one, as far as it shares with the key before.
+    std::size_t m = i < n ? p[0] : 0;
+    for (; i < n; ++i) {
+        const unsigned char* kp = p;
         if (p + 2 > kend) return false;
-        std::size_t shared = p[0], suffix = p[1];
-        p += 2;
-        if (shared > cur_len || shared + suffix > sizeof cur || p + suffix > kend) return false;
-        std::memcpy(cur + shared, p, suffix);
-        cur_len = shared + suffix;
-        p += suffix;
+        const std::size_t shared = p[0], suffix = p[1];
+        const unsigned char* sfx = p + 2;
+        p = sfx + suffix;
+        if (p > kend) return false;
         std::uint32_t nent, nbytes;
         if (!get_varint(p, kend, &nent) || !get_varint(p, kend, &nbytes)) return false;
-        int c = compare(cur, cur_len, q, ql);
+        int c;
+        if (shared == m) {
+            const std::size_t len = shared + suffix;
+            std::size_t j = m;
+            while (j < len && j < ql && sfx[j - shared] == q[j]) ++j;
+            m = j;
+            if (j == len) c = j == ql ? 0 : -1;
+            else if (j == ql) c = 1;
+            else c = sfx[j - shared] < q[j] ? -1 : 1;
+        } else if (shared > m) {
+            c = -1;
+        } else {
+            c = 1;
+            m = shared;
+        }
         if (c == 0) {
             if (nbytes > static_cast<std::size_t>(eend - e)) return false;
+            save(i, kp, e);
             *entries = e;
             *count = nent;
             return true;
@@ -427,12 +535,14 @@ bool Dictionary::find(const std::string& key, const unsigned char** entries, std
         if (c > 0) {
             // The first key after the query: the query is a dead prefix
             // unless this key extends it.
-            *dead = !(cur_len > ql && std::memcmp(cur, q, ql) == 0);
+            save(i, kp, e);
+            *dead = m < ql;
             return false;
         }
         e += nbytes;
         if (e > eend) return false;
     }
+    save(n, p, e);
     // Past the block: look at the next block's head.
     if (lo + 1 < block_count_) {
         const unsigned char* hp;
@@ -446,28 +556,44 @@ bool Dictionary::find(const std::string& key, const unsigned char** entries, std
 
 void Dictionary::for_each(std::string_view reading, void (*cb)(void*, const Entry&), void* ctx) const {
     if (reading.empty() || reading.size() > max_reading_bytes_) return;
-    thread_local std::string key, surface;
-    encode(reading, &key);
-    if (t_dead.serial == serial_ && !t_dead.key.empty() && starts_with(key, t_dead.key)) return;
+    Cursor& cs = t_cursor;
+    if (cs.serial != serial_) {
+        cs.serial = serial_;
+        cs.raw_len = 0;
+        cs.key_len = 0;
+        cs.dead = false;
+        cs.scan = false;
+    }
+    // A reading that extends the last one: its key extends the last key.
+    const std::size_t had = cs.raw_len;
+    const bool extends = had > 0 && reading.size() >= had && std::memcmp(reading.data(), cs.raw, had) == 0 &&
+                         (reading.size() == had || (static_cast<unsigned char>(reading[had]) & 0xc0) != 0x80);
+    if (extends) {
+        if (cs.dead) return;
+        encode(reading.substr(had), cs.key, &cs.key_len);
+    } else {
+        cs.key_len = 0;
+        encode(reading, cs.key, &cs.key_len);
+        cs.dead = false;
+    }
+    std::memcpy(cs.raw, reading.data(), reading.size());
+    cs.raw_len = reading.size();
     const unsigned char* p;
     std::uint32_t count;
     bool dead;
-    if (!find(key, &p, &count, &dead)) {
-        if (dead) {
-            t_dead.serial = serial_;
-            t_dead.key = key;
-        }
+    if (!find(cs.key, cs.key_len, extends, &p, &count, &dead)) {
+        cs.dead = dead;
         return;
     }
     // Copied: the callback may look up other readings. Readings are at most
     // max_reading_bytes_ (checked above) and the compiler keeps them short.
-    char rbuf[256];
-    if (reading.size() > sizeof rbuf) return;
+    char rbuf[kMaxReadingBytes];
     std::memcpy(rbuf, reading.data(), reading.size());
     const std::string_view reading_copy(rbuf, reading.size());
     const unsigned char* end = entries_ + entries_len_;
     std::int32_t cost = 0;
-    std::string word;
+    char wbuf[512];
+    std::string long_word;
     for (std::uint32_t i = 0; i < count; ++i) {
         std::uint32_t pair, c, tag;
         if (!get_varint(p, end, &pair) || !get_varint(p, end, &c) || !get_varint(p, end, &tag)) return;
@@ -479,16 +605,23 @@ void Dictionary::for_each(std::string_view reading, void (*cb)(void*, const Entr
                 s = reading_copy;
                 break;
             case kKatakana:
-                to_katakana(reading_copy, &word);
-                s = word;
+                s = std::string_view(wbuf, to_katakana(reading_copy, wbuf));
                 break;
             case kStemAndTail: {
                 std::uint32_t len;
                 if (!get_varint(p, end, &len) || len > static_cast<std::size_t>(end - p)) return;
-                word.assign(reinterpret_cast<const char*>(p), len);
+                const std::string_view stem(reinterpret_cast<const char*>(p), len);
+                const std::string_view tail = tail_chars(reading_copy, tag >> 2);
                 p += len;
-                word += tail_chars(reading_copy, tag >> 2);
-                s = word;
+                if (stem.size() + tail.size() <= sizeof wbuf) {
+                    std::memcpy(wbuf, stem.data(), stem.size());
+                    std::memcpy(wbuf + stem.size(), tail.data(), tail.size());
+                    s = std::string_view(wbuf, stem.size() + tail.size());
+                } else {
+                    long_word.assign(stem.data(), stem.size());
+                    long_word.append(tail.data(), tail.size());
+                    s = long_word;
+                }
                 break;
             }
             default:
@@ -610,7 +743,8 @@ std::string Dictionary::build_bytes(std::vector<SourceEntry> entries, const std:
             put_varint(ebytes, pair_index[{e.lid, e.rid}]);
             put_varint(ebytes, zigzag(k == 0 ? e.cost : e.cost - prev_cost));
             prev_cost = e.cost;
-            to_katakana(e.reading, &kata);
+            kata.resize(e.reading.size());
+            kata.resize(to_katakana(e.reading, &kata[0]));
             if (e.surface == e.reading) {
                 put_varint(ebytes, kSameAsReading);
             } else if (e.surface == kata) {
@@ -655,9 +789,9 @@ std::string Dictionary::build_bytes(std::vector<SourceEntry> entries, const std:
     std::vector<std::uint64_t> bits(dim * wpr, 0);
     std::vector<std::uint16_t> rank(dim * wpr, 0);
     for (std::size_t r = 0; r < dim; ++r) {
-        const std::int16_t* row = matrix.data() + r * dim;
+        auto row = [&](std::size_t c) { return matrix[r * dim + c]; };
         std::unordered_map<std::int16_t, std::size_t> count;
-        for (std::size_t c = 0; c < dim; ++c) ++count[row[c]];
+        for (std::size_t c = 0; c < dim; ++c) ++count[row(c)];
         std::int16_t mode = 0;
         std::size_t best = 0;
         for (auto& [v, n] : count)
@@ -671,7 +805,7 @@ std::string Dictionary::build_bytes(std::vector<SourceEntry> entries, const std:
         for (std::size_t w = 0; w < wpr; ++w) {
             rank[r * wpr + w] = in_row;
             for (std::size_t b = 0; b < 64 && w * 64 + b < dim; ++b) {
-                std::int16_t v = row[w * 64 + b];
+                std::int16_t v = row(w * 64 + b);
                 if (v != mode) {
                     bits[r * wpr + w] |= std::uint64_t(1) << b;
                     values.push_back(v);
