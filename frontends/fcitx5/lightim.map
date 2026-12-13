@@ -1,0 +1,6 @@
+/* fcitx5 needs only the factory from the add-on; everything else, the C++
+   library's template code included, stays inside it. */
+{
+    global: fcitx_addon_factory_instance;
+    local: *;
+};

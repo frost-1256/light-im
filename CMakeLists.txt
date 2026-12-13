@@ -17,11 +17,32 @@ include(GNUInstallDirs)
 option(LIGHTIM_BUILD_TESTS "Build the engine tests" ON)
 set(LIGHTIM_FCITX5 "AUTO" CACHE STRING "Build the fcitx5 front end (ON, OFF or AUTO)")
 set(LIGHTIM_IBUS "AUTO" CACHE STRING "Build the IBus front end (ON, OFF or AUTO)")
+# Links libstdc++ and libgcc into the IBus engine and the tools, so that they
+# need only libc (and IBus/GLib) from the OS. The fcitx5 add-on always uses
+# the shared libstdc++: fcitx5 itself is C++ and already loads it, and the
+# add-on passes C++ objects to it. See docs/LIGHTWEIGHT.md.
+option(LIGHTIM_STATIC_RUNTIME "Link libstdc++/libgcc statically into the IBus engine and tools" OFF)
+function(lightim_static_runtime target)
+    if(LIGHTIM_STATIC_RUNTIME AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        target_link_options(${target} PRIVATE -static-libstdc++ -static-libgcc)
+    endif()
+endfunction()
 # system.dict goes to <prefix>/share/light-im; the engine also looks there.
 set(LIGHTIM_DATADIR "${CMAKE_INSTALL_FULL_DATADIR}/light-im")
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     add_compile_options(-Wall -Wextra)
+endif()
+
+# Smaller binaries at no cost in speed: only the fcitx5 add-on's factory
+# (which fcitx marks for export itself) is visible outside a binary, and the
+# linker drops code nothing calls. LTO made the binaries smaller still but
+# the engine ran about a quarter more instructions, so it stays off.
+set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND NOT APPLE)
+    add_compile_options(-ffunction-sections -fdata-sections)
+    add_link_options(-Wl,--gc-sections)
 endif()
 
 add_library(lightim_engine STATIC
@@ -43,6 +64,8 @@ target_link_libraries(light-dictc PRIVATE lightim_engine)
 
 add_executable(light-cli tools/cli/main.cpp)
 target_link_libraries(light-cli PRIVATE lightim_engine)
+lightim_static_runtime(light-dictc)
+lightim_static_runtime(light-cli)
 
 install(TARGETS light-cli light-dictc DESTINATION ${CMAKE_INSTALL_BINDIR})
 

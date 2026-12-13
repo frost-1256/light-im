@@ -3,6 +3,10 @@
 add_library(lightim MODULE lightim.cpp)
 set_target_properties(lightim PROPERTIES PREFIX "" CXX_VISIBILITY_PRESET hidden)
 target_link_libraries(lightim PRIVATE lightim_engine Fcitx5::Core)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND NOT APPLE)
+    target_link_options(lightim PRIVATE -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/lightim.map)
+    set_property(TARGET lightim APPEND PROPERTY LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/lightim.map)
+endif()
 
 configure_file(lightim-addon.conf.in ${CMAKE_CURRENT_BINARY_DIR}/lightim-addon.conf @ONLY)
 # Fcitx5Utils says where fcitx5 looks for addons (for example

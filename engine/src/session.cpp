@@ -4,8 +4,8 @@
 #include "lightim/utf8.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
-#include <fstream>
 
 #if defined(__unix__) || defined(__APPLE__)
 #include <sys/stat.h>
@@ -525,8 +525,9 @@ void Session::commit_all() {
 namespace {
 
 bool readable(const std::string& path) {
-    std::ifstream f(path, std::ios::binary);
-    return static_cast<bool>(f);
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (f) std::fclose(f);
+    return f != nullptr;
 }
 
 std::string env(const char* name) {
