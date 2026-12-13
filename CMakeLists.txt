@@ -17,7 +17,8 @@ include(GNUInstallDirs)
 option(LIGHTIM_BUILD_TESTS "Build the engine tests" ON)
 set(LIGHTIM_FCITX5 "AUTO" CACHE STRING "Build the fcitx5 front end (ON, OFF or AUTO)")
 set(LIGHTIM_IBUS "AUTO" CACHE STRING "Build the IBus front end (ON, OFF or AUTO)")
-set(LIGHTIM_DATADIR "${CMAKE_INSTALL_FULL_DATADIR}/light-im" CACHE PATH "Where system.dict is installed")
+# system.dict goes to <prefix>/share/light-im; the engine also looks there.
+set(LIGHTIM_DATADIR "${CMAKE_INSTALL_FULL_DATADIR}/light-im")
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     add_compile_options(-Wall -Wextra)
@@ -53,7 +54,7 @@ if(LIGHTIM_MOZC_DIR)
         COMMENT "Building system.dict from Mozc dictionary_oss"
         VERBATIM)
     add_custom_target(dictionary ALL DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/system.dict)
-    install(FILES ${CMAKE_CURRENT_BINARY_DIR}/system.dict DESTINATION ${LIGHTIM_DATADIR})
+    install(FILES ${CMAKE_CURRENT_BINARY_DIR}/system.dict DESTINATION ${CMAKE_INSTALL_DATADIR}/light-im)
 endif()
 install(FILES LICENSE licenses/mozc-LICENSE.txt licenses/mozc-dictionary_oss-README.txt
         DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/light-im)

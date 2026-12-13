@@ -12,15 +12,19 @@ The plan and its decisions are in `docs/PLAN.md`.
 
 ```sh
 scripts/fetch-mozc.sh                       # Mozc dictionary_oss -> third_party/mozc
-cmake -S . -B build -DLIGHTIM_MOZC_DIR=third_party/mozc/src/data/dictionary_oss
+cmake -S . -B build -DCMAKE_INSTALL_PREFIX=/usr \
+      -DLIGHTIM_MOZC_DIR=$PWD/third_party/mozc/src/data/dictionary_oss
 cmake --build build
 ctest --test-dir build --output-on-failure
 sudo cmake --install build                  # fcitx5 addon, system.dict, light-cli
+fcitx5 -r                                   # restart fcitx5, then add light-im in fcitx5-configtool
 ```
 
 Needs CMake 3.16+, a C++17 compiler (GCC 8+ or Clang 7+), and for the
 fcitx5 front end the Fcitx5Core development files (5.0+) and
 extra-cmake-modules. `-DLIGHTIM_FCITX5=OFF` builds the engine and tools only.
+The prefix must be the one fcitx5 was installed to (usually `/usr`), or
+fcitx5 will not find the addon.
 
 ## Try it without fcitx5
 
